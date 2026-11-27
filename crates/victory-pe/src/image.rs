@@ -191,7 +191,7 @@ impl ImageInfo {
         };
         let delay_imports = parse_delay_imports(&file, opt.size_of_image())?;
         let exports = parse_exports(&file, opt.image_base())?;
-        let tls = parse_tls(&file, data, opt.image_base())?;
+        let tls = parse_tls(&file, data, opt.image_base(), opt.size_of_image())?;
         let codeview = file.pdb_info()?.map(|cv| CodeViewInfo {
             pdb_path: String::from_utf8_lossy(cv.path()).into_owned(),
             guid: cv.guid(),
@@ -395,6 +395,7 @@ fn parse_tls(
     file: &PeFile64<'_>,
     data: &[u8],
     image_base: u64,
+    size_of_image: u32,
 ) -> Result<Option<TlsInfo>, PeError> {
     let Some(dd) = file.data_directory(pe::IMAGE_DIRECTORY_ENTRY_TLS) else {
         return Ok(None);
@@ -412,7 +413,7 @@ fn parse_tls(
 
     let mut callback_rvas = Vec::new();
     if callbacks_va != 0 {
-        let array_rva = va_to_rva(callbacks_va, image_base)?;
+        let array_rva = va_to_rva(callbacks_va, image_base, size_of_image)?;
         let array = sections
             .pe_data_at(data, array_rva)
             .ok_or_else(|| PeError::Malformed("TLS callback array outside of sections".into()))?;
@@ -421,7 +422,7 @@ fn parse_tls(
             if va == 0 {
                 break;
             }
-            callback_rvas.push(va_to_rva(va, image_base)?);
+            callback_rvas.push(va_to_rva(va, image_base, size_of_image)?);
         }
     }
     Ok(Some(TlsInfo {
@@ -431,9 +432,10 @@ fn parse_tls(
     }))
 }
 
-fn va_to_rva(va: u64, image_base: u64) -> Result<u32, PeError> {
+fn va_to_rva(va: u64, image_base: u64, size_of_image: u32) -> Result<u32, PeError> {
     va.checked_sub(image_base)
         .and_then(|rva| u32::try_from(rva).ok())
+        .filter(|&rva| rva < size_of_image)
         .ok_or_else(|| PeError::Malformed(format!("VA 0x{va:x} is outside the image")))
 }
 
@@ -539,6 +541,49 @@ mod tests {
         d.extend_from_slice(body);
         d.resize(0x400, 0);
         d
+    }
+
+    /// TLS directory and callback list in the existing synthetic PE section.
+    fn image_with_tls_callback(callback_va: u64) -> Vec<u8> {
+        let mut data = synthetic_image(&[0; 0x200]);
+        let opt = 0x58;
+        data[opt + 112..opt + 120].fill(0); // no exports
+        let tls_dir = opt + 112 + 8 * 9;
+        data[tls_dir..tls_dir + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+        data[tls_dir + 4..tls_dir + 8].copy_from_slice(&40u32.to_le_bytes());
+        let callbacks = 0x200 + layout::TLS64_ADDRESS_OF_CALLBACKS;
+        data[callbacks..callbacks + 8].copy_from_slice(&0x1_8000_1040u64.to_le_bytes());
+        data[0x240..0x248].copy_from_slice(&callback_va.to_le_bytes());
+        // The zero-initialized next slot terminates the list.
+        data
+    }
+
+    #[test]
+    fn accepts_tls_callback_inside_image() {
+        let info = ImageInfo::parse(&image_with_tls_callback(0x1_8000_1100)).unwrap();
+        assert_eq!(info.tls.unwrap().callback_rvas, [0x1100]);
+    }
+
+    #[test]
+    fn rejects_tls_callback_at_or_beyond_image_end() {
+        for va in [0x1_8000_2000, 0x1_8000_3000, 0x1_7fff_ffff] {
+            assert!(
+                matches!(
+                    ImageInfo::parse(&image_with_tls_callback(va)),
+                    Err(PeError::Malformed(_))
+                ),
+                "invalid TLS callback VA {va:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn tls_va_conversion_obeys_image_bounds() {
+        let base = 0x1_8000_0000;
+        assert_eq!(va_to_rva(base + 0x1fff, base, 0x2000).unwrap(), 0x1fff);
+        assert!(va_to_rva(base + 0x2000, base, 0x2000).is_err());
+        assert!(va_to_rva(base - 1, base, 0x2000).is_err());
+        assert!(va_to_rva(base + 0x1_0000_0000, base, 0x2000).is_err());
     }
 
     #[test]
