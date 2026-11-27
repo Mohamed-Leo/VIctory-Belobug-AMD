@@ -112,7 +112,8 @@ pub(crate) fn list_files(root: &Path, staged: bool) -> Result<Vec<String>> {
             "diff",
             "--cached",
             "--name-only",
-            "--diff-filter=ACMR",
+            // Type changes can replace a link with a regular file containing data.
+            "--diff-filter=ACMRT",
             "-z",
         ])?
         .context("--staged needs a git repository");
