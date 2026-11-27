@@ -101,6 +101,16 @@ impl<'a> Container<'a> {
                 data: body,
             });
         }
+        // Parts must occupy disjoint ranges, including their eight-byte
+        // headers. Sort a separate list so the original part order is kept.
+        let mut ranges: Vec<_> = parts
+            .iter()
+            .map(|part| (part.offset, part.offset + 8 + part.data.len()))
+            .collect();
+        ranges.sort_unstable();
+        if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+            return Err(ShaderError::Malformed("overlapping container parts"));
+        }
         Ok(Container {
             digest,
             version,
@@ -179,5 +189,46 @@ mod tests {
         assert!(Container::parse(&bytes).is_err());
         bytes.truncate(last);
         assert!(Container::parse(&bytes).is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_part_offsets() {
+        let mut bytes = build(&[(FourCC::SFI0, &[]), (FourCC::HASH, &[])]);
+        let first = u32_at(&bytes, HEADER_SIZE).unwrap();
+        bytes[HEADER_SIZE + 4..HEADER_SIZE + 8].copy_from_slice(&first.to_le_bytes());
+        assert_eq!(
+            Container::parse(&bytes).unwrap_err(),
+            ShaderError::Malformed("overlapping container parts")
+        );
+    }
+
+    #[test]
+    fn rejects_part_header_nested_inside_another_part() {
+        // The first part's body looks like a complete second, empty part.
+        let nested = b"HASH\0\0\0\0";
+        let mut bytes = build(&[(FourCC::SFI0, nested), (FourCC::PSV0, &[])]);
+        let first = u32_at(&bytes, HEADER_SIZE).unwrap();
+        bytes[HEADER_SIZE + 4..HEADER_SIZE + 8]
+            .copy_from_slice(&(first + 8).to_le_bytes());
+        assert_eq!(
+            Container::parse(&bytes).unwrap_err(),
+            ShaderError::Malformed("overlapping container parts")
+        );
+    }
+
+    #[test]
+    fn adjacent_parts_are_valid_and_table_order_is_preserved() {
+        let mut bytes = build(&[(FourCC::SFI0, &[1, 2, 3, 4]), (FourCC::HASH, &[])]);
+        assert!(Container::parse(&bytes).is_ok());
+        let first = u32_at(&bytes, HEADER_SIZE).unwrap();
+        let second = u32_at(&bytes, HEADER_SIZE + 4).unwrap();
+        bytes[HEADER_SIZE..HEADER_SIZE + 4].copy_from_slice(&second.to_le_bytes());
+        bytes[HEADER_SIZE + 4..HEADER_SIZE + 8].copy_from_slice(&first.to_le_bytes());
+
+        let container = Container::parse(&bytes).unwrap();
+        assert_eq!(container.parts[0].fourcc, FourCC::HASH);
+        assert_eq!(container.parts[1].fourcc, FourCC::SFI0);
+        assert_eq!(container.parts[1].data, &[1, 2, 3, 4]);
+        assert!(Container::parse(&build(&[])).unwrap().parts.is_empty());
     }
 }
